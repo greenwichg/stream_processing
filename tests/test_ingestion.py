@@ -1,4 +1,4 @@
-"""Tests for the ingestion layer: Kafka producer/consumer and CDC."""
+"""Tests for the ingestion layer: Kafka producer/consumer, CDC, and DynamoDB Streams."""
 
 import time
 import unittest
@@ -6,6 +6,7 @@ import unittest
 from src.ingestion.kafka_producer import KafkaProducer
 from src.ingestion.kafka_consumer import KafkaConsumer
 from src.ingestion.cdc_connector import CDCConnector, OperationType
+from src.ingestion.dynamodb_stream import DynamoDBStream, StreamEventType
 
 
 class TestKafkaProducer(unittest.TestCase):
@@ -184,6 +185,100 @@ class TestCDCConnector(unittest.TestCase):
         self.assertEqual(metrics["source_name"], "order_db")
         self.assertEqual(metrics["source_type"], "mysql")
         self.assertIn("orders", metrics["captured_tables"])
+
+
+class TestDynamoDBStream(unittest.TestCase):
+
+    def setUp(self):
+        self.stream = DynamoDBStream("user_sessions")
+        self.stream.enable(num_shards=4)
+
+    def test_enable_creates_shards(self):
+        self.assertEqual(self.stream.shard_count, 4)
+        self.assertTrue(self.stream.enabled)
+
+    def test_put_item(self):
+        record = self.stream.put_item({"id": "u1", "name": "Alice"})
+        self.assertEqual(record["eventName"], "INSERT")
+        self.assertEqual(record["dynamodb"]["NewImage"]["name"], "Alice")
+        self.assertIsNone(record["dynamodb"]["OldImage"])
+
+    def test_update_item(self):
+        old = {"id": "u1", "status": "active"}
+        new = {"id": "u1", "status": "inactive"}
+        record = self.stream.update_item(old, new)
+        self.assertEqual(record["eventName"], "MODIFY")
+        self.assertEqual(record["dynamodb"]["OldImage"]["status"], "active")
+        self.assertEqual(record["dynamodb"]["NewImage"]["status"], "inactive")
+
+    def test_delete_item(self):
+        record = self.stream.delete_item({"id": "u1", "name": "Alice"})
+        self.assertEqual(record["eventName"], "REMOVE")
+        self.assertEqual(record["dynamodb"]["OldImage"]["name"], "Alice")
+        self.assertIsNone(record["dynamodb"]["NewImage"])
+
+    def test_disabled_stream_raises(self):
+        disabled = DynamoDBStream("disabled_table")
+        with self.assertRaises(RuntimeError):
+            disabled.put_item({"id": "1"})
+
+    def test_event_count(self):
+        self.stream.put_item({"id": "u1"})
+        self.stream.put_item({"id": "u2"})
+        self.stream.delete_item({"id": "u3"})
+        self.assertEqual(self.stream.event_count, 3)
+
+    def test_get_records(self):
+        for i in range(10):
+            self.stream.put_item({"id": f"u{i}"})
+        records = self.stream.get_records()
+        self.assertEqual(len(records), 10)
+
+    def test_get_records_with_limit(self):
+        for i in range(10):
+            self.stream.put_item({"id": f"u{i}"})
+        records = self.stream.get_records(limit=5)
+        self.assertEqual(len(records), 5)
+
+    def test_extract_new_images(self):
+        self.stream.put_item({"id": "u1", "name": "Alice"})
+        self.stream.put_item({"id": "u2", "name": "Bob"})
+        self.stream.delete_item({"id": "u3", "name": "Charlie"})
+
+        images = self.stream.extract_new_images()
+        # Only INSERTs have NewImage, DELETE has None
+        self.assertEqual(len(images), 2)
+        names = {img["name"] for img in images}
+        self.assertEqual(names, {"Alice", "Bob"})
+
+    def test_get_records_since(self):
+        # Use same partition key so all records go to the same shard
+        # and get sequential sequence numbers
+        for i in range(5):
+            self.stream.put_item({"id": "same_user", "seq": i})
+        records = self.stream.get_records_since(3)
+        self.assertEqual(len(records), 2)
+
+    def test_stream_arn(self):
+        self.assertIn("user_sessions", self.stream.stream_arn)
+
+    def test_shard_distribution(self):
+        # Items should be distributed across shards
+        for i in range(100):
+            self.stream.put_item({"id": f"user_{i}", "data": "test"})
+        self.assertEqual(self.stream.event_count, 100)
+
+    def test_metrics(self):
+        self.stream.put_item({"id": "u1"})
+        metrics = self.stream.metrics()
+        self.assertEqual(metrics["table_name"], "user_sessions")
+        self.assertTrue(metrics["enabled"])
+        self.assertEqual(metrics["shards"], 4)
+        self.assertEqual(metrics["event_count"], 1)
+
+    def test_disable(self):
+        self.stream.disable()
+        self.assertFalse(self.stream.enabled)
 
 
 if __name__ == "__main__":

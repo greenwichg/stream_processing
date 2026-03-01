@@ -74,6 +74,7 @@ def run_pipeline():
         .with_kafka(batch_size=100)
         .with_consumer(["orders", "payments", "app_events", "cdc_events"])
         .with_cdc("order_db", "mysql")
+        .with_dynamodb_stream("user_sessions", num_shards=4)
         .with_stream_processor("order_enrichment", parallelism=4)
         .with_stream_processor("realtime_analytics", parallelism=2)
         .with_batch_processor("etl_processor", partition_size=500)
@@ -81,6 +82,7 @@ def run_pipeline():
         .with_schema_registry()
         .with_query_engine()
         .with_realtime_store(segment_granularity_ms=3600000)
+        .with_pinot_store()
         .with_scheduler()
         .with_monitoring()
         .build()
@@ -195,11 +197,24 @@ def run_pipeline():
     pipeline.store("orders", enriched)
     print(f"    CDC captured {len(cdc_events)} changes, stored {len(enriched)} to Iceberg")
 
-    # === STEP 5: Pipeline 3 - DynamoDB Streams (Spark -> S3) ===
-    print("\n[5] Pipeline 3: DynamoDB Streams -> S3...")
-    dynamo_events = [generate_app_event("session_start") for _ in range(50)]
-    pipeline.store("app_sessions", dynamo_events, partition_key="2024-01-15")
-    print(f"    Stored {len(dynamo_events)} session events to S3")
+    # === STEP 5: Pipeline 3 - DynamoDB Streams -> Spark -> S3 ===
+    print("\n[5] Pipeline 3: DynamoDB Streams -> Spark -> S3...")
+    dynamo_stream = pipeline.dynamodb_streams[0]
+
+    # Simulate DynamoDB writes that produce stream events
+    for _ in range(50):
+        event = generate_app_event("session_start")
+        dynamo_stream.put_item(event, partition_key="user_id")
+
+    # Read stream records and extract new images (like a Spark consumer would)
+    stream_records = dynamo_stream.get_records()
+    new_images = dynamo_stream.extract_new_images(stream_records)
+
+    # Spark processes and writes to S3
+    pipeline.store("app_sessions", new_images, partition_key="2024-01-15")
+    print(f"    DynamoDB stream captured {dynamo_stream.event_count} events "
+          f"across {dynamo_stream.shard_count} shards")
+    print(f"    Spark extracted {len(new_images)} records -> S3")
 
     # === STEP 6: Pipeline 4 - App Events (Kafka -> Flink -> Druid) ===
     print("\n[6] Pipeline 4: App Events -> Druid (Real-time)...")
@@ -212,6 +227,23 @@ def run_pipeline():
     # Also push order data to Druid for real-time dashboards
     pipeline.store_realtime("orders_realtime", orders)
     print(f"    Ingested {len(app_events)} app events + {len(orders)} orders to Druid")
+
+    # === STEP 6b: Pinot - User-facing analytics ===
+    print("\n[6b] Pinot: User-facing analytics store...")
+    pipeline.pinot_store.create_table(
+        "order_analytics", table_type="REALTIME",
+        time_column="timestamp",
+        inverted_index_columns=["city", "item", "user_id"],
+    )
+    pipeline.store_pinot("order_analytics", orders)
+    print(f"    Ingested {pipeline.pinot_store.table_size('order_analytics')} "
+          f"orders to Pinot")
+
+    # Register Pinot as a federated source for Trino
+    pipeline.query_engine.register_source(
+        "pinot_order_analytics",
+        lambda table: pipeline.pinot_store.query_sql("order_analytics"),
+    )
 
     # === STEP 7: Run aggregation analytics ===
     print("\n[7] Running real-time analytics...")
@@ -253,6 +285,30 @@ def run_pipeline():
     for city in sorted(city_orders, key=lambda c: c.get("count_amount", 0), reverse=True):
         print(f"      {city.get('city', '?')}: {city.get('count_amount', 0)} orders")
 
+    # === STEP 9b: Pinot queries (user-facing analytics) ===
+    print("\n[9b] Querying Pinot for user-facing analytics...")
+    top_cities = pipeline.pinot_store.query_sql(
+        "order_analytics", group_by="city", agg_fn="sum",
+        agg_column="amount", order_by="-sum_amount", limit=5,
+    )
+    print(f"    Top 5 cities by revenue (Pinot):")
+    for row in top_cities:
+        print(f"      {row.get('city', '?')}: Rs {row.get('sum_amount', 0):.0f}")
+
+    # Point lookup using inverted index
+    lookups = pipeline.pinot_store.lookup("order_analytics", "item", "Biryani")
+    print(f"    Pinot index lookup: {len(lookups)} Biryani orders found")
+
+    # === STEP 9c: Trino federated query across Pinot + Data Lake ===
+    print("\n[9c] Trino federated query (joins across sources)...")
+    federated = pipeline.query_engine.query(
+        "pinot_order_analytics",
+        cluster="reporting",
+        where=lambda r: r.get("amount", 0) > 500,
+        limit=5,
+    )
+    print(f"    Trino -> Pinot: {federated.row_count} high-value orders via federated query")
+
     # === STEP 10: Dashboard ===
     print("\n[10] Pipeline Health Dashboard:")
     health = pipeline.health()
@@ -271,12 +327,14 @@ def run_pipeline():
     print("=" * 60)
     print(f"  Kafka messages produced: {pipeline.producer.sent_count}")
     print(f"  CDC events captured: {cdc.event_count}")
+    print(f"  DynamoDB stream events: {dynamo_stream.event_count}")
     print(f"  Stream records processed: "
           f"{sum(sp.processed_count for sp in pipeline.stream_processors)}")
     print(f"  Batch records processed: "
           f"{sum(bp.total_processed for bp in pipeline.batch_processors)}")
     print(f"  Data lake tables: {len(pipeline.data_lake.list_tables())}")
     print(f"  Druid segments: {pipeline.realtime_store.segment_count}")
+    print(f"  Pinot segments: {pipeline.pinot_store.segment_count}")
     print(f"  Trino queries: {pipeline.query_engine.query_count}")
     print("=" * 60)
 

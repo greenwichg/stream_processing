@@ -1,4 +1,4 @@
-"""Tests for the query layer: query engine and real-time store."""
+"""Tests for the query layer: query engine, real-time store, and Pinot store."""
 
 import time
 import unittest
@@ -6,6 +6,7 @@ import unittest
 from src.storage.data_lake import DataLake
 from src.query.query_engine import QueryEngine
 from src.query.realtime_store import RealtimeStore
+from src.query.pinot_store import PinotStore
 
 
 class TestQueryEngine(unittest.TestCase):
@@ -148,6 +149,122 @@ class TestRealtimeStore(unittest.TestCase):
         metrics = self.store.metrics()
         self.assertIn("orders", metrics["datasources"])
         self.assertEqual(metrics["ingested_count"], 5)
+
+
+class TestPinotStore(unittest.TestCase):
+
+    def setUp(self):
+        self.store = PinotStore(segment_flush_size=100)
+        self.store.create_table(
+            "orders", table_type="REALTIME",
+            time_column="timestamp",
+            inverted_index_columns=["city", "item"],
+        )
+        self.store.ingest("orders", [
+            {"id": "1", "item": "Biryani", "city": "Mumbai", "amount": 300, "timestamp": time.time()},
+            {"id": "2", "item": "Biryani", "city": "Delhi", "amount": 250, "timestamp": time.time()},
+            {"id": "3", "item": "Pizza", "city": "Mumbai", "amount": 400, "timestamp": time.time()},
+            {"id": "4", "item": "Pizza", "city": "Bangalore", "amount": 350, "timestamp": time.time()},
+            {"id": "5", "item": "Burger", "city": "Mumbai", "amount": 200, "timestamp": time.time()},
+        ])
+
+    def test_create_table(self):
+        self.assertIn("orders", self.store.list_tables())
+
+    def test_ingest_count(self):
+        self.assertEqual(self.store.ingested_count, 5)
+
+    def test_table_size(self):
+        self.assertEqual(self.store.table_size("orders"), 5)
+
+    def test_ingest_nonexistent_table_raises(self):
+        with self.assertRaises(ValueError):
+            self.store.ingest("nonexistent", [{"id": "1"}])
+
+    def test_query_all(self):
+        results = self.store.query_sql("orders")
+        self.assertEqual(len(results), 5)
+
+    def test_query_with_columns(self):
+        results = self.store.query_sql("orders", columns=["id", "amount"])
+        for row in results:
+            self.assertIn("id", row)
+            self.assertIn("amount", row)
+            self.assertNotIn("city", row)
+
+    def test_query_with_filter(self):
+        results = self.store.query_sql(
+            "orders", where=lambda r: r["amount"] > 300
+        )
+        self.assertEqual(len(results), 2)
+
+    def test_query_with_order_by(self):
+        results = self.store.query_sql("orders", order_by="-amount")
+        amounts = [r["amount"] for r in results]
+        self.assertEqual(amounts, sorted(amounts, reverse=True))
+
+    def test_query_with_limit(self):
+        results = self.store.query_sql("orders", limit=2)
+        self.assertEqual(len(results), 2)
+
+    def test_aggregate_count(self):
+        results = self.store.query_sql(
+            "orders", group_by="city", agg_fn="count", agg_column="amount"
+        )
+        cities = {r["city"]: r["count_amount"] for r in results}
+        self.assertEqual(cities["Mumbai"], 3)
+        self.assertEqual(cities["Delhi"], 1)
+
+    def test_aggregate_sum(self):
+        results = self.store.query_sql(
+            "orders", group_by="city", agg_fn="sum", agg_column="amount"
+        )
+        cities = {r["city"]: r["sum_amount"] for r in results}
+        self.assertEqual(cities["Mumbai"], 900)
+        self.assertEqual(cities["Delhi"], 250)
+
+    def test_aggregate_with_order_and_limit(self):
+        results = self.store.query_sql(
+            "orders", group_by="city", agg_fn="sum", agg_column="amount",
+            order_by="-sum_amount", limit=2,
+        )
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["city"], "Mumbai")
+
+    def test_inverted_index_lookup(self):
+        results = self.store.lookup("orders", "item", "Biryani")
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(r["item"] == "Biryani" for r in results))
+
+    def test_lookup_no_results(self):
+        results = self.store.lookup("orders", "item", "Sushi")
+        self.assertEqual(len(results), 0)
+
+    def test_lookup_by_city(self):
+        results = self.store.lookup("orders", "city", "Mumbai")
+        self.assertEqual(len(results), 3)
+
+    def test_query_count(self):
+        self.store.query_sql("orders")
+        self.store.lookup("orders", "item", "Biryani")
+        self.assertEqual(self.store.query_count, 2)
+
+    def test_segment_count(self):
+        self.assertGreaterEqual(self.store.segment_count, 1)
+
+    def test_metrics(self):
+        metrics = self.store.metrics()
+        self.assertIn("orders", metrics["tables"])
+        self.assertEqual(metrics["ingested_count"], 5)
+
+    def test_segment_rotation(self):
+        # Create a store with tiny flush size to trigger rotation
+        small_store = PinotStore(segment_flush_size=3)
+        small_store.create_table("tiny")
+        small_store.ingest("tiny", [{"id": str(i)} for i in range(10)])
+        # Should have rotated at least once (3 per segment, 10 records)
+        self.assertGreater(small_store.segment_count, 2)
+        self.assertEqual(small_store.table_size("tiny"), 10)
 
 
 if __name__ == "__main__":

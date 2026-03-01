@@ -10,12 +10,14 @@ from typing import Any, Callable
 from src.ingestion.kafka_producer import KafkaProducer
 from src.ingestion.kafka_consumer import KafkaConsumer
 from src.ingestion.cdc_connector import CDCConnector
+from src.ingestion.dynamodb_stream import DynamoDBStream
 from src.processing.stream_processor import StreamProcessor
 from src.processing.batch_processor import BatchProcessor
 from src.storage.data_lake import DataLake
 from src.storage.schema_registry import SchemaRegistry
 from src.query.query_engine import QueryEngine
 from src.query.realtime_store import RealtimeStore
+from src.query.pinot_store import PinotStore
 from src.orchestration.dag import DAG, Task
 from src.orchestration.scheduler import Scheduler
 from src.monitoring.metrics import MetricsCollector
@@ -30,12 +32,14 @@ class PipelineBuilder:
         self._producer: KafkaProducer | None = None
         self._consumers: list[KafkaConsumer] = []
         self._cdc_connectors: list[CDCConnector] = []
+        self._dynamodb_streams: list[DynamoDBStream] = []
         self._stream_processors: list[StreamProcessor] = []
         self._batch_processors: list[BatchProcessor] = []
         self._data_lake: DataLake | None = None
         self._schema_registry: SchemaRegistry | None = None
         self._query_engine: QueryEngine | None = None
         self._realtime_store: RealtimeStore | None = None
+        self._pinot_store: PinotStore | None = None
         self._scheduler: Scheduler | None = None
         self._metrics: MetricsCollector | None = None
 
@@ -56,6 +60,13 @@ class PipelineBuilder:
                  source_type: str = "mysql") -> "PipelineBuilder":
         cdc = CDCConnector(source_name, source_type)
         self._cdc_connectors.append(cdc)
+        return self
+
+    def with_dynamodb_stream(self, table_name: str,
+                             num_shards: int = 4) -> "PipelineBuilder":
+        stream = DynamoDBStream(table_name)
+        stream.enable(num_shards)
+        self._dynamodb_streams.append(stream)
         return self
 
     def with_stream_processor(self, name: str,
@@ -89,6 +100,11 @@ class PipelineBuilder:
         self._realtime_store = RealtimeStore(segment_granularity_ms)
         return self
 
+    def with_pinot_store(self,
+                         segment_flush_size: int = 50000) -> "PipelineBuilder":
+        self._pinot_store = PinotStore(segment_flush_size)
+        return self
+
     def with_scheduler(self) -> "PipelineBuilder":
         self._scheduler = Scheduler()
         return self
@@ -103,12 +119,14 @@ class PipelineBuilder:
             producer=self._producer,
             consumers=self._consumers,
             cdc_connectors=self._cdc_connectors,
+            dynamodb_streams=self._dynamodb_streams,
             stream_processors=self._stream_processors,
             batch_processors=self._batch_processors,
             data_lake=self._data_lake,
             schema_registry=self._schema_registry,
             query_engine=self._query_engine,
             realtime_store=self._realtime_store,
+            pinot_store=self._pinot_store,
             scheduler=self._scheduler,
             metrics=self._metrics,
         )
@@ -121,24 +139,28 @@ class Pipeline:
                  producer: KafkaProducer | None = None,
                  consumers: list[KafkaConsumer] | None = None,
                  cdc_connectors: list[CDCConnector] | None = None,
+                 dynamodb_streams: list[DynamoDBStream] | None = None,
                  stream_processors: list[StreamProcessor] | None = None,
                  batch_processors: list[BatchProcessor] | None = None,
                  data_lake: DataLake | None = None,
                  schema_registry: SchemaRegistry | None = None,
                  query_engine: QueryEngine | None = None,
                  realtime_store: RealtimeStore | None = None,
+                 pinot_store: PinotStore | None = None,
                  scheduler: Scheduler | None = None,
                  metrics: MetricsCollector | None = None):
         self.name = name
         self.producer = producer
         self.consumers = consumers or []
         self.cdc_connectors = cdc_connectors or []
+        self.dynamodb_streams = dynamodb_streams or []
         self.stream_processors = stream_processors or []
         self.batch_processors = batch_processors or []
         self.data_lake = data_lake
         self.schema_registry = schema_registry
         self.query_engine = query_engine
         self.realtime_store = realtime_store
+        self.pinot_store = pinot_store
         self.scheduler = scheduler
         self.metrics = metrics or MetricsCollector()
         self.dashboard = DashboardProvider(self.metrics)
@@ -190,6 +212,14 @@ class Pipeline:
         self.metrics.increment("realtime_events_ingested", count)
         return count
 
+    def store_pinot(self, table_name: str, records: list[dict]) -> int:
+        if self.pinot_store is None:
+            raise RuntimeError("No Pinot store configured")
+
+        count = self.pinot_store.ingest(table_name, records)
+        self.metrics.increment("pinot_events_ingested", count)
+        return count
+
     def query(self, table: str, **kwargs) -> Any:
         if self.query_engine is None:
             raise RuntimeError("No query engine configured")
@@ -208,12 +238,14 @@ class Pipeline:
                 "producer": self.producer is not None,
                 "consumers": len(self.consumers),
                 "cdc_connectors": len(self.cdc_connectors),
+                "dynamodb_streams": len(self.dynamodb_streams),
                 "stream_processors": len(self.stream_processors),
                 "batch_processors": len(self.batch_processors),
                 "data_lake": self.data_lake is not None,
                 "schema_registry": self.schema_registry is not None,
                 "query_engine": self.query_engine is not None,
                 "realtime_store": self.realtime_store is not None,
+                "pinot_store": self.pinot_store is not None,
                 "scheduler": self.scheduler is not None,
             },
             "health": self.health(),
