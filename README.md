@@ -18,20 +18,20 @@ Orders/Payments/Events
   ▼     ▼          ▼           ▼
 ┌────┐ ┌─────┐  ┌──────┐  ┌──────┐
 │ETL │ │ CDC │  │Dynamo│  │ App  │
-│Batch│ │Flink│  │Spark │  │Events│
+│Batch│ │Flink│  │Streams│  │Events│
 └──┬─┘ └──┬──┘  └──┬───┘  └──┬───┘
    │       │        │         │
    ▼       ▼        ▼         ▼
-┌──────────────────────┐  ┌───────┐
-│  S3 Data Lake        │  │ Druid │
-│  (ORC + Iceberg)     │  │(RT)   │
-└──────────┬───────────┘  └───┬───┘
-           │                  │
-           ▼                  ▼
-       ┌───────┐         ┌────────┐
-       │ Trino │         │Dashbds │
-       │Queries│         │Superset│
-       └───────┘         └────────┘
+┌──────────────────────┐  ┌───────┬───────┐
+│  S3 Data Lake        │  │ Druid │ Pinot │
+│  (ORC + Iceberg)     │  │(RT)   │(OLAP) │
+└──────────┬───────────┘  └───┬───┴───┬───┘
+           │                  │       │
+           ▼                  ▼       ▼
+       ┌───────┐         ┌────────────────┐
+       │ Trino │◄────────│   Dashboards   │
+       │Queries│ federated│   Superset     │
+       └───────┘         └────────────────┘
 ```
 
 ## Components
@@ -41,6 +41,7 @@ Orders/Payments/Events
 | **Ingestion** | `KafkaProducer` | High-throughput event publishing with batching |
 | **Ingestion** | `KafkaConsumer` | Consumer groups with offset management |
 | **Ingestion** | `CDCConnector` | Debezium-style change data capture |
+| **Ingestion** | `DynamoDBStream` | DynamoDB Streams with shard-based partitioning and change capture |
 | **Processing** | `StreamProcessor` | Flink-style operator chaining (map, filter, key_by, window, aggregate) |
 | **Processing** | `BatchProcessor` | Spark/Sqoop-style batch ETL with partitioning |
 | **Processing** | Transforms | Composable transforms: Map, Filter, Aggregate, Window, Join |
@@ -49,6 +50,7 @@ Orders/Payments/Events
 | **Storage** | `SchemaRegistry` | Schema versioning with compatibility checks |
 | **Query** | `QueryEngine` | Trino-style federated queries across data sources |
 | **Query** | `RealtimeStore` | Druid-style columnar store with sub-second aggregations |
+| **Query** | `PinotStore` | Pinot-style OLAP with inverted indexes and fast point lookups |
 | **Orchestration** | `DAG` / `Task` | Airflow-style directed acyclic graphs with dependency resolution |
 | **Orchestration** | `Scheduler` | DAG scheduling, triggering, and execution history |
 | **Monitoring** | `MetricsCollector` | Counters, gauges, histograms, and alerting |
@@ -64,12 +66,14 @@ pipeline = (
     .with_kafka(batch_size=100)
     .with_consumer(["orders", "payments"])
     .with_cdc("order_db", "mysql")
+    .with_dynamodb_stream("user_sessions")
     .with_stream_processor("enrichment", parallelism=4)
     .with_batch_processor("etl", partition_size=500)
     .with_data_lake("/data/lake", "orc")
     .with_schema_registry()
     .with_query_engine()
     .with_realtime_store()
+    .with_pinot_store()
     .with_scheduler()
     .with_monitoring()
     .build()
@@ -107,14 +111,14 @@ stream_processing/
 ├── config/
 │   └── pipeline_config.yaml
 ├── src/
-│   ├── ingestion/          # Kafka + CDC
+│   ├── ingestion/          # Kafka + CDC + DynamoDB Streams
 │   ├── processing/         # Stream + Batch processors
 │   ├── storage/            # Data lake + Schema registry
-│   ├── query/              # Trino + Druid engines
+│   ├── query/              # Trino + Druid + Pinot engines
 │   ├── orchestration/      # DAGs + Scheduler
 │   ├── monitoring/         # Metrics + Dashboards
 │   └── pipeline.py         # Main orchestrator
-├── tests/                  # 134 unit tests
+├── tests/                  # 167 unit tests
 ├── examples/
 │   └── order_pipeline.py   # Zomato-style demo
 └── README.md
