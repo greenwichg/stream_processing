@@ -1,0 +1,72 @@
+kafka:
+  bootstrap_servers:
+    - "localhost:9092"
+  topics:
+    orders: "orders"
+    payments: "payments"
+    locations: "locations"
+    app_events: "app_events"
+    cdc_events: "cdc_events"
+  consumer_group: "stream-processing-group"
+  batch_size: 1000
+  flush_interval_ms: 100
+
+pipelines:
+  batch_etl:
+    source: "mysql"
+    sink: "s3"
+    format: "orc"
+    schedule: "0 */6 * * *"
+    description: "MySQL → Sqoop → S3 (batch ETL)"
+
+  cdc_realtime:
+    source: "mysql_cdc"
+    sink: "iceberg"
+    format: "iceberg"
+    description: "MySQL → Debezium CDC → Kafka → Flink → Iceberg"
+
+  dynamo_streams:
+    source: "dynamodb"
+    sink: "s3"
+    format: "orc"
+    description: "DynamoDB Streams → Spark → S3"
+
+  app_events_realtime:
+    source: "app_events"
+    sink: "druid"
+    format: "json"
+    description: "App Events → Kafka → Flink → Druid"
+
+storage:
+  data_lake:
+    base_path: "/data/lake"
+    format: "orc"
+    partition_by:
+      - "date"
+      - "hour"
+  iceberg:
+    catalog: "default"
+    warehouse: "/data/warehouse"
+
+query:
+  trino:
+    clusters:
+      - name: "adhoc"
+        workers: 10
+        description: "Ad-hoc queries"
+      - name: "etl"
+        workers: 20
+        description: "ETL via Airflow"
+      - name: "reporting"
+        workers: 15
+        description: "Reporting dashboards"
+  druid:
+    segments_per_hour: 100
+    retention_days: 90
+
+monitoring:
+  metrics_interval_seconds: 10
+  alert_thresholds:
+    lag_ms: 5000
+    error_rate: 0.01
+    throughput_min: 1000
